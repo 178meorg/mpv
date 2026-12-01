@@ -1,0 +1,29 @@
+From 946fcce07b6dcd0331c8cc609192aeff5e1924f8 Mon Sep 17 00:00:00 2001
+From: codex <codex-ice@gmail.com>
+Date: Thu, 16 Jul 2026 14:30:00 +0800
+Subject: [PATCH] ffmpeg: pin to stable 9.0.2
+
+Pin the latest FFmpeg 9.x stable release to its full commit hash.
+The release includes the gfxcapture <system_error> fix required by
+current libc++, without following unreleased master changes.
+---
+ packages/ffmpeg.cmake | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/packages/ffmpeg.cmake b/packages/ffmpeg.cmake
+index 252c687..ef6d5c2 100644
+--- a/packages/ffmpeg.cmake
++++ b/packages/ffmpeg.cmake
+@@ -45,6 +45,9 @@ ExternalProject_Add(ffmpeg
+         openal-soft
+     GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git
+     SOURCE_DIR ${SOURCE_LOCATION}
++    GIT_REMOTE_NAME origin
++    GIT_TAG release/9.0
++    GIT_RESET 946fcce07b6dcd0331c8cc609192aeff5e1924f8 # n9.0.2
+     GIT_CLONE_FLAGS "--sparse --filter=tree:0"
+     GIT_CLONE_POST_COMMAND "sparse-checkout set --no-cone /* !tests/ref/fate"
+     UPDATE_COMMAND ""
+-- 
+2.53.0
+

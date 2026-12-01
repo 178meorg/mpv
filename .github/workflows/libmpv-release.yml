@@ -1,0 +1,395 @@
+name: Release libmpv
+
+on:
+  push:
+    tags: ['libmpv-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libmpv-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/178meorg/lzc-player-appimage
+  WINBUILD_REV: 7e36e1eab5094a642c5a3c1771551f06b5ec3224
+
+jobs:
+  linux:
+    name: Linux x86_64 AppImage toolchain
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Export tagged mpv source
+        run: |
+          mkdir "$RUNNER_TEMP/mpv-source"
+          git archive HEAD -- . ':!libmpv-*-build' | tar -x -C "$RUNNER_TEMP/mpv-source"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push AppImage toolchain
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./libmpv-linux-build
+          build-contexts: mpv-source=${{ runner.temp }}/mpv-source
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Record published digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$IMAGE@$DIGEST" > linux-image.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-linux
+          path: linux-image.txt
+          overwrite: true
+
+  windows-llvm:
+    name: LLVM for Windows cross compilation
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/archlinux/archlinux:base-devel
+      options: --user 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: pacman -Syu --noconfirm --needed git cmake ninja wget mimalloc go unzip zstd tar
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: llvm
+        with:
+          path: llvm-linux-x86_64.tar.zst
+          key: llvm-x86_64-${{ env.WINBUILD_REV }}-${{ hashFiles('libmpv-windows-build/patch/*.patch', 'libmpv-windows-build/action/build_toolchain/action.yml') }}-v1
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: shinchiro/mpv-winbuild-cmake
+          ref: ${{ env.WINBUILD_REV }}
+          path: mpv-winbuild-cmake
+          fetch-depth: 0
+      - name: Bootstrap host compiler
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+          GOBIN=/usr/bin go install go.chromium.org/luci/cipd/client/cmd/...@latest
+          cipd install fuchsia/third_party/clang/linux-amd64 latest -root /usr/local/fuchsia-clang
+          echo /usr/local/fuchsia-clang/bin >> "$GITHUB_PATH"
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        uses: ./libmpv-windows-build/action/build_toolchain
+        with:
+          bit: '64'
+          compiler: clang
+          command: ninja -C "$buildroot/build$bit" llvm
+      - if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          test -x mpv-winbuild-cmake/clang_root/bin/clang
+          tar -I 'zstd -T0 -3' --exclude=clang_root/llvm-thinlto --exclude=clang_root/llvm-ccache \
+            -cf llvm-linux-x86_64.tar.zst -C mpv-winbuild-cmake clang_root
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-llvm
+          path: llvm-linux-x86_64.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  windows:
+    name: Windows x86_64 libmpv
+    needs: windows-llvm
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/archlinux/archlinux:base-devel
+      options: --user 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install cross-build dependencies
+        run: |
+          printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf rst2pdf lib32-gcc-libs lib32-glib2 python-cairo curl wget mimalloc ccache python-pip 7zip shaderc zstd sudo
+          python -m pip install --break-system-packages roman
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: shinchiro/mpv-winbuild-cmake
+          ref: ${{ env.WINBUILD_REV }}
+          path: mpv-winbuild-cmake
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-llvm
+      - name: Prepare toolchain and tagged source
+        run: |
+          tar --zstd -xf llvm-linux-x86_64.tar.zst -C mpv-winbuild-cmake
+          rm llvm-linux-x86_64.tar.zst
+          for patch in libmpv-windows-build/patch/*.patch; do
+            git -C mpv-winbuild-cmake am --3way "$PWD/$patch"
+          done
+          # The upstream build expects origin/master in its disposable mpv clone.
+          git init --bare -b master "$RUNNER_TEMP/mpv.git"
+          git push "$RUNNER_TEMP/mpv.git" HEAD:refs/heads/master
+          git config --global "url.file://$RUNNER_TEMP/mpv.git.insteadOf" https://github.com/178meorg/mpv.git
+          git rev-parse HEAD | sed 's/^/sha=/' >> "$GITHUB_ENV"
+      - name: Verify FFmpeg release pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          ffmpeg_cmake="mpv-winbuild-cmake/packages/ffmpeg.cmake"
+          ffmpeg_repo="$(awk '$1 == "GIT_REPOSITORY" { print $2; exit }' "$ffmpeg_cmake")"
+          ffmpeg_branch="$(awk '$1 == "GIT_TAG" { print $2; exit }' "$ffmpeg_cmake")"
+          ffmpeg_commit="$(awk '$1 == "GIT_RESET" { print $2; exit }' "$ffmpeg_cmake")"
+          ffmpeg_version="$(awk '$1 == "GIT_RESET" && $3 == "#" { print $4; exit }' "$ffmpeg_cmake")"
+
+          if [[ -z "$ffmpeg_repo" || -z "$ffmpeg_branch" || -z "$ffmpeg_commit" || -z "$ffmpeg_version" ]]; then
+            echo "FFmpeg pin is incomplete in $ffmpeg_cmake" >&2
+            exit 1
+          fi
+          if [[ ! "$ffmpeg_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FFmpeg must be pinned to a full commit hash, got: $ffmpeg_commit" >&2
+            exit 1
+          fi
+
+          git ls-remote --exit-code --heads "$ffmpeg_repo" "refs/heads/$ffmpeg_branch" >/dev/null
+          tag_commit="$(git ls-remote "$ffmpeg_repo" "refs/tags/$ffmpeg_version^{}" | awk 'NR == 1 { print $1 }')"
+          if [[ "$tag_commit" != "$ffmpeg_commit" ]]; then
+            echo "$ffmpeg_version resolves to $tag_commit, expected $ffmpeg_commit" >&2
+            exit 1
+          fi
+
+          echo "Validated FFmpeg $ffmpeg_version ($ffmpeg_commit) on $ffmpeg_branch."
+
+      - name: Verify uchardet release pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          uchardet_cmake="mpv-winbuild-cmake/packages/uchardet.cmake"
+          uchardet_repo="$(awk '$1 == "GIT_REPOSITORY" { print $2; exit }' "$uchardet_cmake")"
+          uchardet_commit="$(awk '$1 == "GIT_RESET" { print $2; exit }' "$uchardet_cmake")"
+          uchardet_version="$(awk '$1 == "GIT_RESET" && $3 == "#" { print $4; exit }' "$uchardet_cmake")"
+          if [[ ! "$uchardet_commit" =~ ^[0-9a-f]{40}$ || "$uchardet_version" != "v0.0.8" ]]; then
+            echo "Invalid uchardet compatibility pin" >&2
+            exit 1
+          fi
+          tag_commit="$(git ls-remote --exit-code "$uchardet_repo" "refs/tags/$uchardet_version^{}" | awk 'NR == 1 { print $1 }')"
+          if [[ "$tag_commit" != "$uchardet_commit" ]]; then
+            echo "$uchardet_version resolves to $tag_commit, expected $uchardet_commit" >&2
+            exit 1
+          fi
+          echo "Validated uchardet $uchardet_version ($uchardet_commit)."
+      - name: Build and verify Windows development archive
+        working-directory: mpv-winbuild-cmake
+        run: |
+          bash ../libmpv-windows-build/build.sh -t 64 -c clang -s false
+          test "$(git -C src_packages/mpv rev-parse HEAD)" = "$sha"
+          packages=(release/mpv-dev-x86_64-*.7z)
+          test "${#packages[@]}" -eq 1
+          archive="libmpv-${GITHUB_REF_NAME#libmpv-}-windows-x86_64.7z"
+          cp "${packages[0]}" "$GITHUB_WORKSPACE/$archive"
+          7z x "$GITHUB_WORKSPACE/$archive" -o"$RUNNER_TEMP/libmpv-check" >/dev/null
+          dll=$(find "$RUNNER_TEMP/libmpv-check" -name libmpv-2.dll -print -quit)
+          test -f "$dll"
+          test -f "$(dirname "$dll")/include/mpv/client.h"
+          LIBMPV_OBJDUMP="$PWD/clang_root/bin/llvm-objdump" bash ../libmpv-windows-build/scripts/check-libmpv-runtime.sh "$dll"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-windows-x86_64
+          path: libmpv-*-windows-x86_64.7z
+          if-no-files-found: error
+          overwrite: true
+
+  windows-runtime:
+    name: Load packaged libmpv on Windows
+    needs: windows
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: libmpv-windows-x86_64
+      - name: Load DLL and check Blu-ray WebDAV support
+        shell: bash
+        run: |
+          7z x libmpv-*-windows-x86_64.7z -ocheck
+          python - <<'PYTHON'
+          import ctypes
+          from pathlib import Path
+          dll, = Path('check').rglob('libmpv-2.dll')
+          mpv = ctypes.CDLL(str(dll.resolve()))
+          mpv.mpv_create.restype = ctypes.c_void_p
+          handle = ctypes.c_void_p(mpv.mpv_create())
+          assert handle and mpv.mpv_initialize(handle) == 0
+          mpv.mpv_get_property_string.restype = ctypes.c_void_p
+          protocols = ctypes.c_void_p(mpv.mpv_get_property_string(handle, b'protocol-list'))
+          assert protocols and b'bd-webdav' in ctypes.string_at(protocols).split(b',')
+          mpv.mpv_free(protocols)
+          mpv.mpv_terminate_destroy(handle)
+          PYTHON
+
+  macos:
+    name: Build macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+
+    defaults:
+      run:
+        working-directory: libmpv-macos-build
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      MPV_SOURCE_DIR: ${{ github.workspace }}
+      MPV_REF: ${{ github.ref_name }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache source archives
+        uses: actions/cache@v4
+        with:
+          path: libmpv-macos-build/third_party/src/archives
+          key: src-${{ hashFiles('libmpv-macos-build/third_party/manifest/deps.env') }}
+          restore-keys: src-
+
+      - name: Fetch third-party sources
+        shell: bash
+        run: third_party/scripts/fetch.sh
+
+      - name: Build libmpv dependency stack
+        shell: bash
+        run: |
+          third_party/scripts/build-all.sh \
+            --arch "${{ matrix.arch }}" \
+            --target "${MACOSX_DEPLOYMENT_TARGET}" \
+            --profile enhanced-lgpl
+
+      - name: Audit install prefix
+        shell: bash
+        run: |
+          prefix="third_party/install/macos-${{ matrix.arch }}"
+          third_party/scripts/audit-macos-minver.sh "$prefix" "${MACOSX_DEPLOYMENT_TARGET}"
+          third_party/scripts/audit-rpaths.sh "$prefix"
+          third_party/scripts/audit-forbidden-paths.sh "$prefix"
+
+      - name: Package libmpv bundle
+        shell: bash
+        run: |
+          third_party/scripts/package-libmpv.sh \
+            --arch "${{ matrix.arch }}" \
+            --target "${MACOSX_DEPLOYMENT_TARGET}" \
+            --profile enhanced-lgpl
+
+      - name: Audit packaged bundle
+        shell: bash
+        run: |
+          pkg="$(find dist -name 'libmpv-*-macos-${{ matrix.arch }}.tar.gz' -type f | head -n 1)"
+          test -n "$pkg"
+          check_dir="$RUNNER_TEMP/libmpv-check"
+          rm -rf "$check_dir"
+          mkdir -p "$check_dir"
+          tar -xzf "$pkg" -C "$check_dir"
+          lib_dir="$check_dir/$(basename "$pkg" .tar.gz)/lib"
+          check_link() {
+            local binary="$1" name="$2" dep
+            dep="$(otool -L "$binary" | awk -v name="$name" \
+              '$1 ~ ("^@rpath/" name "[.][0-9.]*dylib$") {print $1}')"
+            test -n "$dep" && test -f "$lib_dir/${dep##*/}" || {
+              echo "Missing bundled $name dependency for $binary" >&2
+              return 1
+            }
+            printf '%s\n' "$lib_dir/${dep##*/}"
+          }
+          bluray="$(check_link "$lib_dir/libmpv.dylib" libbluray)"
+          for name in libudfread libfreetype libxml2; do
+            check_link "$bluray" "$name"
+          done
+          third_party/scripts/audit-macos-minver.sh "$check_dir" "${MACOSX_DEPLOYMENT_TARGET}"
+          third_party/scripts/audit-rpaths.sh "$check_dir"
+          third_party/scripts/audit-forbidden-paths.sh "$check_dir"
+
+          python3 - "$lib_dir/libmpv.dylib" <<'PYTHON'
+          import ctypes
+          import sys
+          mpv = ctypes.CDLL(sys.argv[1])
+          mpv.mpv_create.restype = ctypes.c_void_p
+          handle = ctypes.c_void_p(mpv.mpv_create())
+          assert handle and mpv.mpv_initialize(handle) == 0
+          mpv.mpv_get_property_string.restype = ctypes.c_void_p
+          protocols = ctypes.c_void_p(mpv.mpv_get_property_string(handle, b'protocol-list'))
+          assert protocols and b'bd-webdav' in ctypes.string_at(protocols).split(b',')
+          mpv.mpv_free(protocols)
+          mpv.mpv_terminate_destroy(handle)
+          PYTHON
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-macos-${{ matrix.arch }}
+          path: libmpv-macos-build/dist/libmpv-*.tar.gz
+          overwrite: true
+          if-no-files-found: error
+
+  release:
+    name: Publish unified GitHub Release
+    needs: [linux, windows-runtime, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libmpv-*
+          merge-multiple: true
+          path: dist
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          tag="$GITHUB_REF_NAME"
+          version="${tag#libmpv-}"
+          archives=("libmpv-$version-windows-x86_64.7z" "libmpv-$version-macos-arm64.tar.gz" "libmpv-$version-macos-x86_64.tar.gz")
+          for archive in "${archives[@]}"; do test -s "$archive"; done
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          ref=$(cat linux-image.txt)
+          digest=${ref#"$IMAGE@"}
+          [[ "$ref" == "$IMAGE@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'mpv commit `%s`\n\nLinux x86_64 AppImage toolchain\n\n```sh\ndocker pull %s\n```\n\nImage tag `%s:%s`\n' \
+            "$(git rev-parse HEAD)" "$ref" "$IMAGE" "$tag" > "$RUNNER_TEMP/notes.md"
+          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json"; then
+            jq -e '.isDraft' "$RUNNER_TEMP/release.json" >/dev/null || {
+              echo "Release $tag is already published" >&2
+              exit 1
+            }
+          else
+            gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          gh release upload "$tag" "${archives[@]}" SHA256SUMS.txt --clobber
+          gh release edit "$tag" --notes-file "$RUNNER_TEMP/notes.md" --draft=false

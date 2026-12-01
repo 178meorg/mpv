@@ -1,0 +1,24 @@
+# Upgrade libmpv on the existing Linux x86_64 CI toolchain.
+FROM registry.corp.lazycat.cloud/lzc-player/lzc-player-appimage:0.1.8@sha256:ff60ddc785f92a3db42bec66639fdb61f17359f08ec71a5c8396b6efbf6018f2
+
+# Keep curl, its shared library and headers on the same Ubuntu security build.
+RUN apt-get -o Dir::Etc::sourceparts=- update \
+    && apt-get -o Dir::Etc::sourceparts=- install -y --no-install-recommends --allow-downgrades \
+        curl/jammy-security libcurl4/jammy-security libcurl4-openssl-dev/jammy-security \
+    && rm -rf /var/lib/apt/lists/* \
+    && pkg-config --exists libbluray libcurl libxml-2.0
+
+ARG MPV_COMMIT=5004f7948b8c74792f823e24bd992d32b2fdf996
+ENV MPV_TRACK=@${MPV_COMMIT}
+
+RUN cd /usr/local/.cache/mpv-build \
+    && git -C mpv fetch --depth=1 origin "${MPV_COMMIT}" \
+    && git -C mpv checkout --detach "${MPV_COMMIT}" \
+    && scripts/mpv-clean \
+    && scripts/mpv-config -Dmanpage-build=disabled \
+    && scripts/mpv-build -j"$(nproc)" \
+    && scripts/mpv-install \
+    && pkg-config --variable=libdir mpv > /etc/ld.so.conf.d/libmpv.conf \
+    && ldconfig \
+    && pkg-config --exists mpv \
+    && mpv --list-protocols | grep -w bd-webdav
