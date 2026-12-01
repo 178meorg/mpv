@@ -1,4 +1,5 @@
 /* Per-disc read-only WebDAV callbacks for libbluray. */
+#include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
@@ -11,7 +12,9 @@
 #include <libxml/tree.h>
 
 #include "mpv_talloc.h"
+#include "common/msg.h"
 #include "misc/thread_tools.h"
+#include "osdep/timer.h"
 #include "options/m_config.h"
 #include "stream/network.h"
 #include "stream/stream.h"
@@ -39,17 +42,45 @@ static size_t receive_body(char *data, size_t size, size_t count, void *opaque)
     return bytes;
 }
 
+static bool read_decimal(const char **cursor, int64_t *value)
+{
+    if (**cursor < '0' || **cursor > '9')
+        return false;
+    errno = 0;
+    char *end;
+    intmax_t number = strtoimax(*cursor, &end, 10);
+    if (errno == ERANGE || number > INT64_MAX)
+        return false;
+    *cursor = end;
+    *value = number;
+    return true;
+}
+
 static size_t receive_header(char *data, size_t size, size_t count, void *opaque)
 {
     struct transfer *t = opaque;
     size_t bytes = size * count;
-    if (bytes > 14 && bytes < 128 && !strncasecmp(data, "Content-Range:", 14)) {
+    if (bytes >= 14 && !strncasecmp(data, "Content-Range:", 14)) {
+        t->total = -1;
         char line[128];
+        if (bytes >= sizeof(line) || memchr(data, 0, bytes))
+            return bytes;
         memcpy(line, data, bytes);
         line[bytes] = 0;
-        if (sscanf(line + 14, " bytes %"SCNd64"-%"SCNd64"/%"SCNd64,
-                   &t->start, &t->end, &t->total) != 3)
-            t->total = -1;
+        const char *p = line + 14;
+        p += strspn(p, " \t");
+        if (strncasecmp(p, "bytes ", 6))
+            return bytes;
+        p += 6;
+        int64_t start, end, total;
+        if (read_decimal(&p, &start) && *p++ == '-' &&
+            read_decimal(&p, &end) && *p++ == '/' &&
+            read_decimal(&p, &total) && p[strspn(p, " \t\r\n")] == 0 &&
+            start <= end && end < total) {
+            t->start = start;
+            t->end = end;
+            t->total = total;
+        }
     }
     return bytes;
 }
@@ -58,6 +89,24 @@ static int cancelled(void *opaque, curl_off_t a, curl_off_t b, curl_off_t c, cur
 {
     struct disc *disc = opaque;
     return mp_cancel_test(disc->stream->cancel);
+}
+
+static bool transient_error(CURLcode result, long status)
+{
+    if (status >= 300)
+        return status == 408 || status == 502 || status == 503 || status == 504;
+    switch (result) {
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_PARTIAL_FILE:
+    case CURLE_RECV_ERROR:
+    case CURLE_SEND_ERROR:
+    case CURLE_GOT_NOTHING:
+    case CURLE_HTTP2_STREAM:
+        return true;
+    default:
+        return false;
+    }
 }
 
 static bool request(struct disc *disc, CURL *curl, const char *url,
@@ -84,7 +133,13 @@ static bool request(struct disc *disc, CURL *curl, const char *url,
     curl_easy_setopt(curl, CURLOPT_RANGE, range);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_PROXY, disc->opts->http_proxy);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)((disc->opts->timeout > 0 ? disc->opts->timeout : 15) * 1000));
+    double seconds = disc->opts->timeout > 0 ? disc->opts->timeout : 15;
+    long timeout_ms = seconds >= INT_MAX / 1000.0 ? INT_MAX
+                      : MPMAX(1L, (long)(seconds * 1000));
+    if (curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms) != CURLE_OK) {
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
+        goto error;
+    }
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelled);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, disc);
@@ -92,14 +147,33 @@ static bool request(struct disc *disc, CURL *curl, const char *url,
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, t);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, receive_header);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, t);
-    t->length = 0;
-    t->total = -1;
-    CURLcode result = curl_easy_perform(curl);
-    long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    bool ok = false;
+    for (int attempt = 0; attempt < 3 && !mp_cancel_test(disc->stream->cancel); attempt++) {
+        t->length = 0;
+        t->start = t->end = t->total = -1;
+        curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, (long)(attempt > 0));
+        CURLcode result = curl_easy_perform(curl);
+        long status = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        // Without Content-Length a premature EOF can look successful to curl.
+        if (result == CURLE_OK && range && status == 206 && t->start >= 0 &&
+            t->end >= t->start && t->end < t->total &&
+            (int64_t)t->length < t->end - t->start + 1)
+            result = CURLE_PARTIAL_FILE;
+        ok = result == CURLE_OK && status == (range ? 206 : 207);
+        if (ok || attempt == 2 || !transient_error(result, status))
+            break;
+        MP_VERBOSE(disc->stream, "WebDAV retry %d/2 (HTTP %ld, %s)\n",
+                   attempt + 1, status, curl_easy_strerror(result));
+        double delay = 0.25 * (attempt + 1);
+        if (disc->stream->cancel)
+            mp_cancel_wait(disc->stream->cancel, delay);
+        else
+            mp_sleep_ns(MP_TIME_S_TO_NS(delay));
+    }
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
     curl_slist_free_all(headers);
-    return result == CURLE_OK && status == (range ? 206 : 207);
+    return ok;
 error:
     curl_slist_free_all(headers);
     return false;
@@ -135,24 +209,49 @@ struct dav_file {
     char *url;
     struct transfer cache;
     int64_t pos, size;
+    bool media;
+    double fetch_seconds;
 };
 
-static bool refill(struct dav_file *f)
+static bool refill(struct dav_file *f, int64_t pos)
 {
-    int64_t length = (int64_t)f->cache.limit;
-    if (f->size >= 0 && length > f->size - f->pos)
-        length = f->size - f->pos;
-    int64_t last = f->pos + (length - 1);
-    char range[64];
-    snprintf(range, sizeof(range), "%"PRId64"-%"PRId64, f->pos, last);
     struct transfer *t = &f->cache;
-    if (!request(f->disc, f->curl, f->url, range, t) || t->start != f->pos ||
-        t->total <= f->pos || (f->size >= 0 && f->size != t->total) ||
+    size_t window = 64 * 1024;
+    if (f->media) {
+        window = 2 * 1024 * 1024;
+        if (t->length && pos == t->end + 1) {
+            double timeout = f->disc->opts->timeout;
+            window = t->limit;
+            if (f->fetch_seconds < (timeout > 0 ? timeout : 15) / 4)
+                window = MPMIN(window * 2, 8 * 1024 * 1024);
+        }
+    }
+    int64_t length = window;
+    if (f->size >= 0)
+        length = MPMIN(length, f->size - pos);
+    size_t capacity = ta_get_size(t->body);
+    if ((size_t)length > capacity) {
+        char *body = ta_realloc_size(f, t->body, length);
+        if (body)
+            t->body = body;
+        else if (capacity)
+            length = capacity;
+        else
+            return false;
+    }
+    t->limit = length;
+    int64_t last = pos + (length - 1);
+    char range[64];
+    snprintf(range, sizeof(range), "%"PRId64"-%"PRId64, pos, last);
+    double started = mp_time_sec();
+    if (!request(f->disc, f->curl, f->url, range, t) || t->start != pos ||
+        t->total <= pos || (f->size >= 0 && f->size != t->total) ||
         t->end != (last < t->total ? last : t->total - 1) ||
         t->end - t->start + 1 != (int64_t)t->length) {
         t->length = 0;
         return false;
     }
+    f->fetch_seconds = mp_time_sec() - started;
     f->size = t->total;
     return true;
 }
@@ -161,18 +260,21 @@ static int64_t file_read(BD_FILE_H *api, uint8_t *out, int64_t len)
 {
     struct dav_file *f = api->internal;
     int64_t done = 0;
-    while (done < len && f->pos < f->size) {
+    int64_t pos = f->pos;
+    while (done < len && pos < f->size) {
         if (mp_cancel_test(f->disc->stream->cancel)) return -1;
-        if (f->pos < f->cache.start || f->pos - f->cache.start >= (int64_t)f->cache.length) {
-            if (!refill(f)) return -1;
+        if (!f->cache.length || pos < f->cache.start ||
+            pos - f->cache.start >= (int64_t)f->cache.length) {
+            if (!refill(f, pos)) return -1;
         }
-        size_t offset = f->pos - f->cache.start;
+        size_t offset = pos - f->cache.start;
         int64_t amount = f->cache.length - offset;
         if (amount > len - done) amount = len - done;
         memcpy(out + done, f->cache.body + offset, amount);
-        f->pos += amount;
+        pos += amount;
         done += amount;
     }
+    f->pos = pos;
     return done;
 }
 
@@ -207,9 +309,8 @@ static BD_FILE_H *open_file(void *opaque, const char *path)
     f->url = child_url(f, opaque, path, false);
     f->curl = curl_easy_init();
     const char *ext = strrchr(path, '.');
-    f->cache.limit = ext && !strcasecmp(ext, ".m2ts") ? 2 * 1024 * 1024 : 64 * 1024;
-    f->cache.body = talloc_size(f, f->cache.limit);
-    if (f->url && f->curl && refill(f)) return &f->api;
+    f->media = ext && !strcasecmp(ext, ".m2ts");
+    if (f->url && f->curl && refill(f, 0)) return &f->api;
     file_close(&f->api);
     return NULL;
 }
