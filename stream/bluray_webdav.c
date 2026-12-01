@@ -15,6 +15,7 @@
 #include "common/msg.h"
 #include "misc/thread_tools.h"
 #include "osdep/timer.h"
+#include "osdep/threads.h"
 #include "options/m_config.h"
 #include "stream/network.h"
 #include "stream/stream.h"
@@ -23,7 +24,40 @@ struct disc {
     struct stream *stream;
     struct mp_network_opts *opts;
     char *root, *query;
+    const char *proxy;
+    mp_mutex curl_lock;
+    CURL *idle_curl;
 };
+
+// One idle handle retains the connection cache between requests on this disc.
+// Overlapping callbacks borrow independent handles without serializing I/O.
+static CURL *borrow_curl(struct disc *disc)
+{
+    mp_mutex_lock(&disc->curl_lock);
+    CURL *curl = disc->idle_curl;
+    disc->idle_curl = NULL;
+    mp_mutex_unlock(&disc->curl_lock);
+    return curl ? curl : curl_easy_init();
+}
+
+static void return_curl(struct disc *disc, CURL *curl)
+{
+    curl_easy_reset(curl);
+    mp_mutex_lock(&disc->curl_lock);
+    CURL *previous = disc->idle_curl;
+    disc->idle_curl = curl;
+    mp_mutex_unlock(&disc->curl_lock);
+    if (previous)
+        curl_easy_cleanup(previous);
+}
+
+static void destroy_disc(void *ptr)
+{
+    struct disc *disc = ptr;
+    if (disc->idle_curl)
+        curl_easy_cleanup(disc->idle_curl);
+    mp_mutex_destroy(&disc->curl_lock);
+}
 
 struct transfer {
     char *body;
@@ -109,7 +143,7 @@ static bool transient_error(CURLcode result, long status)
     }
 }
 
-static bool request(struct disc *disc, CURL *curl, const char *url,
+static bool perform_request(struct disc *disc, CURL *curl, const char *url,
                     const char *range, struct transfer *t)
 {
     struct curl_slist *headers = NULL;
@@ -126,13 +160,12 @@ static bool request(struct disc *disc, CURL *curl, const char *url,
         if (!next) goto error;
         headers = next;
     }
-    curl_easy_reset(curl); // Reuse connection, clear previous request settings.
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, range ? "GET" : "PROPFIND");
     curl_easy_setopt(curl, CURLOPT_RANGE, range);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_PROXY, disc->opts->http_proxy);
+    curl_easy_setopt(curl, CURLOPT_PROXY, disc->proxy);
     double seconds = disc->opts->timeout > 0 ? disc->opts->timeout : 15;
     long timeout_ms = seconds >= INT_MAX / 1000.0 ? INT_MAX
                       : MPMAX(1L, (long)(seconds * 1000));
@@ -179,6 +212,17 @@ error:
     return false;
 }
 
+static bool request(struct disc *disc, const char *url, const char *range,
+                    struct transfer *transfer)
+{
+    CURL *curl = borrow_curl(disc);
+    if (!curl)
+        return false;
+    bool ok = perform_request(disc, curl, url, range, transfer);
+    return_curl(disc, curl);
+    return ok;
+}
+
 // Only libbluray-relative names can be appended to the approved disc root.
 static char *child_url(void *parent, struct disc *disc, const char *path, bool directory)
 {
@@ -205,7 +249,6 @@ static char *child_url(void *parent, struct disc *disc, const char *path, bool d
 struct dav_file {
     BD_FILE_H api;
     struct disc *disc;
-    CURL *curl;
     char *url;
     struct transfer cache;
     int64_t pos, size;
@@ -244,7 +287,7 @@ static bool refill(struct dav_file *f, int64_t pos)
     char range[64];
     snprintf(range, sizeof(range), "%"PRId64"-%"PRId64, pos, last);
     double started = mp_time_sec();
-    if (!request(f->disc, f->curl, f->url, range, t) || t->start != pos ||
+    if (!request(f->disc, f->url, range, t) || t->start != pos ||
         t->total <= pos || (f->size >= 0 && f->size != t->total) ||
         t->end != (last < t->total ? last : t->total - 1) ||
         t->end - t->start + 1 != (int64_t)t->length) {
@@ -296,7 +339,6 @@ static int64_t file_tell(BD_FILE_H *api) { return ((struct dav_file *)api->inter
 static void file_close(BD_FILE_H *api)
 {
     struct dav_file *f = api->internal;
-    if (f->curl) curl_easy_cleanup(f->curl);
     talloc_free(f);
 }
 
@@ -307,10 +349,9 @@ static BD_FILE_H *open_file(void *opaque, const char *path)
     f->disc = opaque;
     f->size = -1;
     f->url = child_url(f, opaque, path, false);
-    f->curl = curl_easy_init();
     const char *ext = strrchr(path, '.');
     f->media = ext && !strcasecmp(ext, ".m2ts");
-    if (f->url && f->curl && refill(f, 0)) return &f->api;
+    if (f->url && refill(f, 0)) return &f->api;
     file_close(&f->api);
     return NULL;
 }
@@ -344,9 +385,7 @@ static BD_DIR_H *open_dir(void *opaque, const char *path)
     char *url = child_url(tmp, opaque, path, true);
     struct transfer t = {.limit = 4 * 1024 * 1024};
     t.body = talloc_size(tmp, t.limit);
-    CURL *curl = curl_easy_init();
-    bool ok = curl && url && request(opaque, curl, url, NULL, &t);
-    if (curl) curl_easy_cleanup(curl);
+    bool ok = url && request(opaque, url, NULL, &t);
     xmlDoc *doc = ok ? xmlReadMemory(t.body, t.length, NULL, NULL, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING) : NULL;
     xmlNode *root = doc ? xmlDocGetRootElement(doc) : NULL;
     ok = dav_node(root, "multistatus") && !doc->intSubset;
@@ -388,15 +427,19 @@ static BD_DIR_H *open_dir(void *opaque, const char *path)
     return NULL;
 }
 
-int lzc_open_webdav_disc(BLURAY *bd, struct stream *stream, const char *url)
+int lzc_open_webdav_disc(BLURAY *bd, struct stream *stream, const char *url,
+                         const char *proxy)
 {
     if (strncmp(url, "https://", 8) && strncmp(url, "http://", 7)) return 0;
     size_t n = strcspn(url, "?");
     if (!n || url[n - 1] != '/' || strchr(url, '#')) return 0;
     struct disc *d = talloc_zero(stream, struct disc);
+    mp_mutex_init(&d->curl_lock);
+    talloc_set_destructor(d, destroy_disc);
     d->root = talloc_strndup(d, url, n);
     d->query = talloc_strdup(d, url + n);
     d->stream = stream;
     d->opts = mp_get_config_group(d, stream->global, &mp_network_conf);
+    d->proxy = proxy && proxy[0] ? talloc_strdup(d, proxy) : d->opts->http_proxy;
     return bd_open_files(bd, d, open_dir, open_file);
 }

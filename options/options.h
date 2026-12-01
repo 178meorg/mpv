@@ -160,6 +160,7 @@ struct mp_osd_render_opts {
 };
 
 struct mp_bluray_opts {
+    char *webdav_proxy;
     char *bluray_device;
     char *keyfile;
     int angle;

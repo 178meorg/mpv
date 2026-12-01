@@ -73,6 +73,11 @@ img_utils = static_library('img-utils', 'img_utils.c', include_directories: incd
                            dependencies: [libavcodec, libplacebo], objects: img_utils_objects)
 
 # The actual tests.
+if get_option('cplayer') and features['libbluray'] and not meson.is_cross_build()
+    test('bluray-webdav-connections', python,
+         args: [files('bluray_webdav_connections.py'), mpv])
+endif
+
 chmap_files = [
     'audio/chmap_avchannel.c',
     'audio/chmap_sel.c',

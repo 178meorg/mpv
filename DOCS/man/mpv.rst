@@ -1337,7 +1337,8 @@ PROTOCOLS
     query string. For example, use ``https://dav.example/movie/?owner=admin``.
     Child requests retain the query string. The server must support depth-one
     PROPFIND and byte ranges. Requests use the configured HTTP header fields,
-    proxy and timeout. Redirects are rejected. This protocol requires the
+    proxy and timeout. Connections are reused across requests within one disc
+    and released when the disc closes. Redirects are rejected. This protocol requires the
     WebDAV-enabled libbluray stream backend.
 
 ``bd://[title][/device]`` ``--bluray-device=PATH``

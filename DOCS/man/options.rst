@@ -3992,6 +3992,11 @@ Disc Devices
 
         ``mpv bd:// --bluray-device=/path/to/bd/``
 
+``--bluray-webdav-proxy=<URL>``
+    Override the proxy for ``bd-webdav://`` requests only. For a SOCKS5 proxy,
+    use ``socks5://`` for local hostname resolution or ``socks5h://`` for
+    proxy-side resolution. If unset or empty, ``--http-proxy`` applies.
+
 ``--bluray-region=<auto|a|b|c>``
     Blu-ray player region code (default: auto). ``auto`` leaves libbluray's
     own default in place, which is region B. Only matters for discs whose

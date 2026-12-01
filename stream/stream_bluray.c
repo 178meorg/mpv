@@ -84,6 +84,7 @@
 const struct m_sub_options stream_bluray_conf = {
     .opts = (const struct m_option[]) {
         {"device", OPT_STRING(bluray_device), .flags = M_OPT_FILE},
+        {"webdav-proxy", OPT_STRING(webdav_proxy)},
         {"key-file", OPT_STRING(keyfile), .flags = M_OPT_FILE},
         {"angle", OPT_INT(angle), M_RANGE(1, 999)},
         {"min-title-length", OPT_INT(min_title_length), M_RANGE(0, 86400)},
@@ -1530,7 +1531,7 @@ static int bluray_stream_open_internal(stream_t *s)
     if (b->opts->keyfile && b->opts->keyfile[0])
         keyfile = mp_get_user_path(NULL, s->global, b->opts->keyfile);
     bool webdav = strncmp(s->url, "bd-webdav://", 12) == 0;
-    int opened = webdav ? lzc_open_webdav_disc(bd, s, device)
+    int opened = webdav ? lzc_open_webdav_disc(bd, s, device, b->opts->webdav_proxy)
                         : bd_open_disc(bd, device_tmp, keyfile);
     talloc_free(keyfile);
     talloc_free(device_tmp);
