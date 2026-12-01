@@ -26,6 +26,7 @@
 #include <assert.h>
 
 #include <libbluray/bluray.h>
+#include "bluray_webdav.h"
 #include <libbluray/meta_data.h>
 #include <libbluray/overlay.h>
 #include <libbluray/keys.h>
@@ -1528,12 +1529,14 @@ static int bluray_stream_open_internal(stream_t *s)
     char *keyfile = NULL;
     if (b->opts->keyfile && b->opts->keyfile[0])
         keyfile = mp_get_user_path(NULL, s->global, b->opts->keyfile);
-    int opened = bd_open_disc(bd, device_tmp, keyfile);
+    bool webdav = strncmp(s->url, "bd-webdav://", 12) == 0;
+    int opened = webdav ? lzc_open_webdav_disc(bd, s, device)
+                        : bd_open_disc(bd, device_tmp, keyfile);
     talloc_free(keyfile);
     talloc_free(device_tmp);
     if (!opened) {
         if (!b->probing)
-            MP_ERR(s, "Couldn't open Blu-ray device: %s\n", device);
+            MP_ERR(s, "Couldn't open Blu-ray device: %s\n", webdav ? "WebDAV" : device);
         ret = STREAM_UNSUPPORTED;
         goto err;
     }
@@ -1736,7 +1739,7 @@ static int bluray_stream_open(stream_t *s)
 const stream_info_t stream_info_bluray = {
     .name = "bd",
     .open = bluray_stream_open,
-    .protocols = (const char*const[]){ "bd", "br", "bluray", NULL },
+    .protocols = (const char*const[]){ "bd", "br", "bluray", "bd-webdav", NULL },
     .stream_origin = STREAM_ORIGIN_UNSAFE,
 };
 

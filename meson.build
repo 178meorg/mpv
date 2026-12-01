@@ -726,7 +726,8 @@ libbluray = dependency('libbluray', version: '>= 1.0.2', required: get_option('l
 features += {'libbluray': libbluray.found()}
 if features['libbluray']
     dependencies += libbluray
-    sources += files('stream/stream_bluray.c')
+    dependencies += [dependency('libcurl'), dependency('libxml-2.0')]
+    sources += files('stream/stream_bluray.c', 'stream/bluray_webdav.c')
 endif
 
 libm = cc.find_library('m', required: false)

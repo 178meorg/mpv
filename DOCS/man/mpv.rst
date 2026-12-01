@@ -1331,6 +1331,15 @@ PROTOCOLS
 
     Play a path from  Samba share. (Requires FFmpeg support.)
 
+``bd-webdav://longest/`` ``--bluray-device=URL``
+    Play a Blu-ray directory on an HTTP(S) WebDAV server. Set the device URL
+    to the directory **containing** ``BDMV/``, with a trailing slash before any
+    query string. For example, use ``https://dav.example/movie/?owner=admin``.
+    Child requests retain the query string. The server must support depth-one
+    PROPFIND and byte ranges. Requests use the configured HTTP header fields,
+    proxy and timeout. Redirects are rejected. This protocol requires the
+    WebDAV-enabled libbluray stream backend.
+
 ``bd://[title][/device]`` ``--bluray-device=PATH``
 
     Play a Blu-ray disc. Since libbluray 1.0.1, you can read from ISO files
