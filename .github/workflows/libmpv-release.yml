@@ -147,6 +147,7 @@ jobs:
             git -C mpv-winbuild-cmake am --3way "$PWD/$patch"
           done
           # The upstream build expects origin/master in its disposable mpv clone.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git init --bare -b master "$RUNNER_TEMP/mpv.git"
           git push "$RUNNER_TEMP/mpv.git" HEAD:refs/heads/master
           git config --global "url.file://$RUNNER_TEMP/mpv.git.insteadOf" https://github.com/178meorg/mpv.git
