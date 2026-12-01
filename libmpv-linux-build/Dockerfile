@@ -19,7 +19,7 @@ ENV QT_ROOT=/opt/Qt/${QT_VERSION}/gcc_64
 ENV PATH=/opt/Qt/${QT_VERSION}/gcc_64/bin:${PATH}
 ENV CMAKE_PREFIX_PATH=/opt/Qt/${QT_VERSION}/gcc_64
 ENV LD_LIBRARY_PATH=/usr/local/lib64:/usr/local/lib:/opt/Qt/${QT_VERSION}/gcc_64/lib
-ENV PKG_CONFIG_PATH=/usr/local/lib64/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig
+ENV PKG_CONFIG_PATH=/usr/lib64/pkgconfig:/usr/local/.cache/mpv-build/build_libs/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig
 ENV MPV_BUILD_MODE=${MPV_BUILD_MODE}
 ENV MPV_LIBPLACEBO_TRACK=${MPV_LIBPLACEBO_TRACK}
 
@@ -171,10 +171,9 @@ RUN apt-get -o Dir::Etc::sourceparts=- update \
 COPY . /usr/local/.cache/mpv-build/
 COPY --from=mpv-source / /usr/local/.cache/mpv-build/mpv/
 COPY scripts/install-mpv-build.sh /usr/local/bin/install-mpv-build.sh
-RUN chmod +x /usr/local/bin/install-mpv-build.sh \
+RUN set -ex; chmod +x /usr/local/bin/install-mpv-build.sh \
     && /usr/local/bin/install-mpv-build.sh \
-    && PKG_CONFIG_PATH="/usr/local/.cache/mpv-build/build_libs/lib/pkgconfig:${PKG_CONFIG_PATH}" \
-       pkg-config --exists libavformat libavcodec libavutil libswscale \
+    && pkg-config --print-errors --exists mpv libavformat libavcodec libavutil libswscale \
     && pkg-config --variable=libdir mpv > /etc/ld.so.conf.d/libmpv.conf \
     && ldconfig \
     && mpv --list-protocols | grep -w bd-webdav

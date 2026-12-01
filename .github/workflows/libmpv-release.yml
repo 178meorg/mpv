@@ -68,7 +68,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - run: pacman -Syu --noconfirm --needed git cmake ninja wget mimalloc go unzip zstd tar
+      - run: pacman -Syu --noconfirm --needed git cmake ninja meson wget mimalloc go unzip zstd tar
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         id: llvm
