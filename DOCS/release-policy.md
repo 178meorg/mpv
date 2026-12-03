@@ -52,6 +52,22 @@ then be merged to master so `git describe` will pick up the tag.
 This does not apply to patch releases, which are tagged directly on the
 `release/0.X` branch. The master branch always remains at v0.X.0.
 
+Platform-specific libmpv releases
+---------------------------------
+
+Pushing a `libmpv-v*` tag builds Linux, Windows and both macOS architectures.
+To publish just one platform, run **Release libmpv** from the Actions tab,
+select the source branch, and enter a new tag and the platform. For example:
+
+```sh
+gh workflow run libmpv-release.yml --ref master -f tag=libmpv-v0.42.2 -f platform=windows
+```
+
+The workflow creates the tag on the selected commit. To add another platform to
+that release later, use the tag as `--ref` and pass the same `tag` value. Choose
+`linux`, `windows`, `macos` or `all`. Linux publishes the GHCR image and its
+pull command. Windows and macOS add their archives to the release checksum file.
+
 Release notes template
 ----------------------
 

@@ -6,6 +6,19 @@ restores the LLVM toolchain, applies the local patches to mpv-winbuild-cmake,
 and packages the development DLL, import library and public headers. A
 Windows runner loads the packaged DLL before the unified release is published.
 
+The first successful release for a toolchain revision includes the LLVM archive
+and its checksum. Later Windows builds download the matching archive from that
+release and verify its SHA-256. Changing the pinned toolchain revision or the
+patch/action fingerprint selects a new archive.
+
+The first release built with a new dependency recipe also saves `winbuild-sdk-*.tar.zst`,
+created after building the prerequisites and before compiling libplacebo, FFmpeg
+and mpv. It contains the cross compiler, installed MinGW sysroot, and glad and
+fast_float sources needed by libplacebo. Later tags verify and restore this SDK
+and compile all three projects again. The SDK key covers the winbuild
+revision, patches, compiler action and Windows build script. To refresh floating
+dependency revisions, bump the SDK archive version in the release workflow.
+
 Based on <https://github.com/shinchiro/mpv-winbuild-cmake>.
 
 > [!NOTE]

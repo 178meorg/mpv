@@ -61,7 +61,16 @@ build() {
     if [ "$compiler" == "clang" ]; then
         clang_option=(-DCMAKE_INSTALL_PREFIX=$clang_root -DMINGW_INSTALL_PREFIX=$buildroot/build$bit/install/$arch-w64-mingw32 -DCLANG_PACKAGES_LTO=ON)
     fi
+    if [[ ${MPV_PREBUILT_DEPS:-0} == 1 ]]; then
+        clang_option+=(-DMPV_PREBUILT_DEPS=ON)
+    fi
     cmake -Wno-dev --fresh -DTARGET_ARCH=$arch-w64-mingw32 $gcc_arch -DCOMPILER_TOOLCHAIN=$compiler "${clang_option[@]}" $extra_option -DENABLE_CCACHE=ON -DSINGLE_SOURCE_LOCATION=$srcdir -DRUSTUP_LOCATION=$buildroot/install_rustup -G Ninja -H$gitdir -B$buildroot/build$bit
+
+    if [[ ${MPV_PREBUILT_DEPS:-0} == 1 ]]; then
+        # The restored prerequisites leave libplacebo, FFmpeg and mpv to build.
+        ninja -C "$buildroot/build$bit" mpv
+        return
+    fi
 
     ninja -C $buildroot/build$bit download || true
 
@@ -112,6 +121,13 @@ build() {
             ninja -C "$buildroot/build$bit" "$package_name-fullclean" || exit 1
         fi
     done
+    if [[ -n ${MPV_PREREQUISITES_ARCHIVE:-} ]]; then
+        ninja -C "$buildroot/build$bit" windows-prerequisites
+        # libplacebo's Meson setup reads glad and fast_float from their source trees.
+        tar -I 'zstd -T0 -3' --exclude=.git --exclude=ccache --exclude=thinlto \
+            --exclude=llvm-thinlto --exclude=llvm-ccache -cf "$MPV_PREREQUISITES_ARCHIVE" \
+            -C "$buildroot" clang_root "build$bit/install" src_packages/glad src_packages/fast_float
+    fi
     ninja -C $buildroot/build$bit mpv-fullclean
     
     ninja -C $buildroot/build$bit mpv

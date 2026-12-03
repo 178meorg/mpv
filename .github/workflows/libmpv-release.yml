@@ -4,19 +4,58 @@ on:
   push:
     tags: ['libmpv-v*']
 
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag for the selected commit (libmpv-v*)
+        type: string
+        required: true
+      platform:
+        description: Platform to publish
+        type: choice
+        default: all
+        options: [all, linux, windows, macos]
+
 permissions:
   contents: read
 
 concurrency:
-  group: libmpv-release-${{ github.ref }}
+  group: libmpv-release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   IMAGE: ghcr.io/178meorg/lzc-player-appimage
   WINBUILD_REV: 7e36e1eab5094a642c5a3c1771551f06b5ec3224
 
 jobs:
+  tag:
+    name: Verify release tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create or verify tag at the selected commit
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^libmpv-v[0-9A-Za-z_.-]+$ && ${#RELEASE_TAG} -le 128 ]]
+          ref="refs/tags/$RELEASE_TAG"
+          git check-ref-format "$ref"
+          if [[ -n $(git ls-remote --refs origin "$ref") ]]; then
+            git fetch --depth=1 origin "$ref"
+            [[ $(git rev-parse 'FETCH_HEAD^{commit}') == $(git rev-parse HEAD) ]] || {
+              echo "Select $RELEASE_TAG as the workflow ref to build its existing commit." >&2
+              exit 1
+            }
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            git push origin "HEAD:$ref"
+          fi
+
   linux:
+    needs: tag
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     name: Linux x86_64 AppImage toolchain
     runs-on: ubuntu-latest
     permissions:
@@ -42,7 +81,7 @@ jobs:
           build-contexts: mpv-source=${{ runner.temp }}/mpv-source
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+          tags: ${{ env.IMAGE }}:${{ env.RELEASE_TAG }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -59,6 +98,11 @@ jobs:
           overwrite: true
 
   windows-llvm:
+    needs: tag
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
+    permissions:
+      actions: read
+      contents: read
     name: LLVM for Windows cross compilation
     runs-on: ubuntu-latest
     container:
@@ -67,15 +111,57 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      archive: ${{ steps.lookup.outputs.archive }}
+      release: ${{ steps.lookup.outputs.release }}
+      digest: ${{ steps.lookup.outputs.digest }}
     steps:
-      - run: pacman -Syu --noconfirm --needed git cmake ninja meson wget mimalloc go unzip zstd tar
+      - run: pacman -Syu --noconfirm --needed git github-cli jq
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - name: Find compatible LLVM in published releases
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECIPE: ${{ hashFiles('libmpv-windows-build/patch/*.patch', 'libmpv-windows-build/action/build_toolchain/action.yml') }}
+        run: |
+          archive="llvm-linux-x86_64-${WINBUILD_REV}-${RECIPE}-v1.tar.zst"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -rs --arg archive "$archive" '
+            first(.[][] | select(.draft == false) | . as $release | .assets[] |
+              select(.name == $archive and .state == "uploaded" and
+                     (.digest // "" | test("^sha256:[0-9a-f]{64}$"))) |
+              "release=\($release.tag_name)\ndigest=\(.digest)") // empty
+          ' "$RUNNER_TEMP/releases.json" >> "$GITHUB_OUTPUT"
+      - if: steps.lookup.outputs.release == ''
+        run: pacman -S --noconfirm --needed cmake ninja meson wget mimalloc go unzip zstd tar
+      - if: steps.lookup.outputs.release == ''
+        uses: actions/cache@v4
         id: llvm
         with:
           path: llvm-linux-x86_64.tar.zst
           key: llvm-x86_64-${{ env.WINBUILD_REV }}-${{ hashFiles('libmpv-windows-build/patch/*.patch', 'libmpv-windows-build/action/build_toolchain/action.yml') }}-v1
-      - if: steps.llvm.outputs.cache-hit != 'true'
+      - name: Recover the verified v0.42.0 LLVM artifact
+        id: legacy
+        if: >-
+          steps.lookup.outputs.release == '' && steps.llvm.outputs.cache-hit != 'true' &&
+          env.WINBUILD_REV == '7e36e1eab5094a642c5a3c1771551f06b5ec3224'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Git objects from the successful v0.42.0 build that produced this artifact.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          [[ $(git rev-parse HEAD:libmpv-windows-build/patch) == 4c448344a32e38f082dcc725f944049855cd8473 ]] || exit 0
+          [[ $(git rev-parse HEAD:libmpv-windows-build/action/build_toolchain/action.yml) == c0d1df46af202e52db06b5eb48876bc9079d425d ]] || exit 0
+          zip="$RUNNER_TEMP/legacy-llvm.zip"
+          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15481242291/zip" > "$zip"; then
+            echo "04db9cd1a598ebbf3c7fc3a6773476f6450189fde1de03ed25d29dc2760d3b24  $zip" | sha256sum -c -
+            unzip -o "$zip" llvm-linux-x86_64.tar.zst
+            echo 'restored=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Previous workflow artifact unavailable. Building LLVM from source.'
+          fi
+      - if: steps.lookup.outputs.release == '' && steps.llvm.outputs.cache-hit != 'true' && steps.legacy.outputs.restored != 'true'
         uses: actions/checkout@v4
         with:
           repository: shinchiro/mpv-winbuild-cmake
@@ -83,25 +169,26 @@ jobs:
           path: mpv-winbuild-cmake
           fetch-depth: 0
       - name: Bootstrap host compiler
-        if: steps.llvm.outputs.cache-hit != 'true'
+        if: steps.lookup.outputs.release == '' && steps.llvm.outputs.cache-hit != 'true' && steps.legacy.outputs.restored != 'true'
         run: |
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
           GOBIN=/usr/bin go install go.chromium.org/luci/cipd/client/cmd/...@latest
           cipd install fuchsia/third_party/clang/linux-amd64 latest -root /usr/local/fuchsia-clang
           echo /usr/local/fuchsia-clang/bin >> "$GITHUB_PATH"
-      - if: steps.llvm.outputs.cache-hit != 'true'
+      - if: steps.lookup.outputs.release == '' && steps.llvm.outputs.cache-hit != 'true' && steps.legacy.outputs.restored != 'true'
         uses: ./libmpv-windows-build/action/build_toolchain
         with:
           bit: '64'
           compiler: clang
           command: ninja -C "$buildroot/build$bit" llvm
-      - if: steps.llvm.outputs.cache-hit != 'true'
+      - if: steps.lookup.outputs.release == '' && steps.llvm.outputs.cache-hit != 'true' && steps.legacy.outputs.restored != 'true'
         run: |
           test -x mpv-winbuild-cmake/clang_root/bin/clang
           tar -I 'zstd -T0 -3' --exclude=clang_root/llvm-thinlto --exclude=clang_root/llvm-ccache \
             -cf llvm-linux-x86_64.tar.zst -C mpv-winbuild-cmake clang_root
-      - uses: actions/upload-artifact@v4
+      - if: steps.lookup.outputs.release == ''
+        uses: actions/upload-artifact@v4
         with:
           name: windows-llvm
           path: llvm-linux-x86_64.tar.zst
@@ -119,11 +206,14 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      sdk_archive: ${{ steps.sdk.outputs.archive }}
+      sdk_release: ${{ steps.sdk.outputs.release }}
     steps:
       - name: Install cross-build dependencies
         run: |
           printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
-          pacman -Syu --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf rst2pdf lib32-gcc-libs lib32-glib2 python-cairo curl wget mimalloc ccache python-pip 7zip shaderc zstd sudo
+          pacman -Syu --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf rst2pdf lib32-gcc-libs lib32-glib2 python-cairo curl wget mimalloc ccache python-pip 7zip shaderc zstd sudo github-cli jq
           python -m pip install --break-system-packages roman
           git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
@@ -136,16 +226,58 @@ jobs:
           ref: ${{ env.WINBUILD_REV }}
           path: mpv-winbuild-cmake
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - name: Find matching Windows dependency SDK
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECIPE: ${{ hashFiles('libmpv-windows-build/patch/*.patch', 'libmpv-windows-build/action/build_toolchain/action.yml', 'libmpv-windows-build/build.sh', 'libmpv-windows-build/scripts/mpv-prebuilt-deps.patch') }}
+        run: |
+          archive="winbuild-sdk-x86_64-clang-${WINBUILD_REV}-${RECIPE}-v1.tar.zst"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg archive "$archive" '
+            first(.[][] | select(.draft == false) | . as $release | .assets[] |
+              select(.name == $archive and .state == "uploaded" and
+                     (.digest // "" | test("^sha256:[0-9a-f]{64}$"))) |
+              "release=\($release.tag_name)\ndigest=\(.digest)") // empty
+          ' >> "$GITHUB_OUTPUT"
+      - name: Restore verified Windows dependency SDK
+        if: steps.sdk.outputs.release != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.sdk.outputs.archive }}
+          DIGEST: ${{ steps.sdk.outputs.digest }}
+          RELEASE_TAG: ${{ steps.sdk.outputs.release }}
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ARCHIVE"
+          printf '%s  %s\n' "${DIGEST#sha256:}" "$ARCHIVE" | sha256sum -c -
+          tar --zstd -xf "$ARCHIVE" -C mpv-winbuild-cmake
+          rm "$ARCHIVE"
+          echo 'MPV_PREBUILT_DEPS=1' >> "$GITHUB_ENV"
+      - name: Download verified LLVM from a previous release
+        if: steps.sdk.outputs.release == '' && needs.windows-llvm.outputs.release != ''
+        env:
+          ARCHIVE: ${{ needs.windows-llvm.outputs.archive }}
+          DIGEST: ${{ needs.windows-llvm.outputs.digest }}
+          RELEASE_TAG: ${{ needs.windows-llvm.outputs.release }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ARCHIVE"
+          printf '%s  %s\n' "${DIGEST#sha256:}" "$ARCHIVE" | sha256sum -c -
+          mv "$ARCHIVE" llvm-linux-x86_64.tar.zst
+      - if: steps.sdk.outputs.release == '' && needs.windows-llvm.outputs.release == ''
+        uses: actions/download-artifact@v4
         with:
           name: windows-llvm
       - name: Prepare toolchain and tagged source
         run: |
-          tar --zstd -xf llvm-linux-x86_64.tar.zst -C mpv-winbuild-cmake
-          rm llvm-linux-x86_64.tar.zst
+          if [[ ${MPV_PREBUILT_DEPS:-0} != 1 ]]; then
+            tar --zstd -xf llvm-linux-x86_64.tar.zst -C mpv-winbuild-cmake
+            rm llvm-linux-x86_64.tar.zst
+          fi
           for patch in libmpv-windows-build/patch/*.patch; do
             git -C mpv-winbuild-cmake am --3way "$PWD/$patch"
           done
+          git -C mpv-winbuild-cmake apply "$PWD/libmpv-windows-build/scripts/mpv-prebuilt-deps.patch"
           # The upstream build expects origin/master in its disposable mpv clone.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git init --bare -b master "$RUNNER_TEMP/mpv.git"
@@ -199,19 +331,32 @@ jobs:
           fi
           echo "Validated uchardet $uchardet_version ($uchardet_commit)."
       - name: Build and verify Windows development archive
+        env:
+          SDK_ARCHIVE: ${{ steps.sdk.outputs.archive }}
         working-directory: mpv-winbuild-cmake
         run: |
+          if [[ ${MPV_PREBUILT_DEPS:-0} != 1 ]]; then
+            export MPV_PREREQUISITES_ARCHIVE="$GITHUB_WORKSPACE/$SDK_ARCHIVE"
+          fi
           bash ../libmpv-windows-build/build.sh -t 64 -c clang -s false
           test "$(git -C src_packages/mpv rev-parse HEAD)" = "$sha"
           packages=(release/mpv-dev-x86_64-*.7z)
           test "${#packages[@]}" -eq 1
-          archive="libmpv-${GITHUB_REF_NAME#libmpv-}-windows-x86_64.7z"
+          archive="libmpv-${RELEASE_TAG#libmpv-}-windows-x86_64.7z"
           cp "${packages[0]}" "$GITHUB_WORKSPACE/$archive"
           7z x "$GITHUB_WORKSPACE/$archive" -o"$RUNNER_TEMP/libmpv-check" >/dev/null
           dll=$(find "$RUNNER_TEMP/libmpv-check" -name libmpv-2.dll -print -quit)
           test -f "$dll"
           test -f "$(dirname "$dll")/include/mpv/client.h"
           LIBMPV_OBJDUMP="$PWD/clang_root/bin/llvm-objdump" bash ../libmpv-windows-build/scripts/check-libmpv-runtime.sh "$dll"
+      - if: steps.sdk.outputs.release == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-sdk
+          path: ${{ steps.sdk.outputs.archive }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
         with:
           name: libmpv-windows-x86_64
@@ -247,6 +392,8 @@ jobs:
           PYTHON
 
   macos:
+    needs: tag
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     name: Build macOS ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
 
@@ -256,7 +403,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       MPV_SOURCE_DIR: ${{ github.workspace }}
-      MPV_REF: ${{ github.ref_name }}
+      MPV_REF: ${{ inputs.tag || github.ref_name }}
 
     strategy:
       fail-fast: false
@@ -358,7 +505,10 @@ jobs:
 
   release:
     name: Publish unified GitHub Release
-    needs: [linux, windows-runtime, macos]
+    needs: [tag, linux, windows-llvm, windows, windows-runtime, macos]
+    if: >-
+      !cancelled() && needs.tag.result == 'success' && !contains(needs.*.result, 'failure') &&
+      (needs.linux.result == 'success' || needs.windows-runtime.result == 'success' || needs.macos.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -369,28 +519,23 @@ jobs:
           pattern: libmpv-*
           merge-multiple: true
           path: dist
+      - if: needs.windows.result == 'success' && needs.windows-llvm.outputs.release == ''
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-llvm
+          path: llvm
+      - if: needs.windows.result == 'success' && needs.windows.outputs.sdk_release == ''
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-sdk
+          path: dist
       - name: Verify assets and publish
         env:
           GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform || 'all' }}
+          SDK_ARCHIVE: ${{ needs.windows.outputs.sdk_archive }}
+          SDK_RELEASE: ${{ needs.windows.outputs.sdk_release }}
+          LLVM_ARCHIVE: ${{ needs.windows-llvm.outputs.archive }}
+          LLVM_RELEASE: ${{ needs.windows-llvm.outputs.release }}
         working-directory: dist
-        run: |
-          tag="$GITHUB_REF_NAME"
-          version="${tag#libmpv-}"
-          archives=("libmpv-$version-windows-x86_64.7z" "libmpv-$version-macos-arm64.tar.gz" "libmpv-$version-macos-x86_64.tar.gz")
-          for archive in "${archives[@]}"; do test -s "$archive"; done
-          sha256sum "${archives[@]}" > SHA256SUMS.txt
-          ref=$(cat linux-image.txt)
-          digest=${ref#"$IMAGE@"}
-          [[ "$ref" == "$IMAGE@$digest" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          printf 'mpv commit `%s`\n\nLinux x86_64 AppImage toolchain\n\n```sh\ndocker pull %s\n```\n\nImage tag `%s:%s`\n' \
-            "$(git rev-parse HEAD)" "$ref" "$IMAGE" "$tag" > "$RUNNER_TEMP/notes.md"
-          if gh release view "$tag" --json isDraft > "$RUNNER_TEMP/release.json"; then
-            jq -e '.isDraft' "$RUNNER_TEMP/release.json" >/dev/null || {
-              echo "Release $tag is already published" >&2
-              exit 1
-            }
-          else
-            gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"
-          fi
-          gh release upload "$tag" "${archives[@]}" SHA256SUMS.txt --clobber
-          gh release edit "$tag" --notes-file "$RUNNER_TEMP/notes.md" --draft=false
+        run: bash ../ci/publish-libmpv.sh
