@@ -8,6 +8,7 @@ import threading
 
 
 requests = collections.defaultdict(list)
+paths = collections.defaultdict(set)
 
 
 class DiscServer(BaseHTTPRequestHandler):
@@ -16,6 +17,7 @@ class DiscServer(BaseHTTPRequestHandler):
     def missing(self):
         disc = self.path.split('/')[1]
         requests[disc].append(self.client_address)
+        paths[disc].add((self.command, self.path))
         self.send_response(404)
         self.send_header('Content-Length', '0')
         self.end_headers()
@@ -40,6 +42,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), DiscServer) as server:
         thread.join()
 
 for disc in ('first', 'second'):
+    assert ('GET', f'/{disc}/BDMV/index.bdmv') in paths[disc], paths
     assert len(requests[disc]) > 1, requests
     assert len(set(requests[disc])) == 1, requests
 assert requests['first'][0] != requests['second'][0], requests

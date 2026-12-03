@@ -228,7 +228,12 @@ static char *child_url(void *parent, struct disc *disc, const char *path, bool d
 {
     char *url = talloc_strdup(parent, disc->root);
     while (*path) {
+#ifdef _WIN32
+        // libbluray uses native separators even for its virtual filesystem.
+        const char *slash = strpbrk(path, "/\\");
+#else
         const char *slash = strchr(path, '/');
+#endif
         size_t n = slash ? (size_t)(slash - path) : strlen(path);
         if (!n || n > 255 || (n == 1 && *path == '.') ||
             (n == 2 && !memcmp(path, "..", 2)) || memchr(path, '\\', n))
