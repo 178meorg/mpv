@@ -1530,8 +1530,9 @@ static int bluray_stream_open_internal(stream_t *s)
     char *keyfile = NULL;
     if (b->opts->keyfile && b->opts->keyfile[0])
         keyfile = mp_get_user_path(NULL, s->global, b->opts->keyfile);
-    bool webdav = strncmp(s->url, "bd-webdav://", 12) == 0;
-    int opened = webdav ? lzc_open_webdav_disc(bd, s, device, b->opts->webdav_proxy)
+    bool image = strncmp(s->url, "bd-webdav-iso://", 16) == 0;
+    bool webdav = image || strncmp(s->url, "bd-webdav://", 12) == 0;
+    int opened = webdav ? lzc_open_webdav_disc(bd, s, device, b->opts->webdav_proxy, image)
                         : bd_open_disc(bd, device_tmp, keyfile);
     talloc_free(keyfile);
     talloc_free(device_tmp);
@@ -1740,7 +1741,7 @@ static int bluray_stream_open(stream_t *s)
 const stream_info_t stream_info_bluray = {
     .name = "bd",
     .open = bluray_stream_open,
-    .protocols = (const char*const[]){ "bd", "br", "bluray", "bd-webdav", NULL },
+    .protocols = (const char*const[]){ "bd", "br", "bluray", "bd-webdav", "bd-webdav-iso", NULL },
     .stream_origin = STREAM_ORIGIN_UNSAFE,
 };
 

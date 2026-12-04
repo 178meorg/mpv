@@ -3993,7 +3993,7 @@ Disc Devices
         ``mpv bd:// --bluray-device=/path/to/bd/``
 
 ``--bluray-webdav-proxy=<URL>``
-    Override the proxy for ``bd-webdav://`` requests only. For a SOCKS5 proxy,
+    Override the proxy for ``bd-webdav://`` and ``bd-webdav-iso://`` requests. For a SOCKS5 proxy,
     use ``socks5://`` for local hostname resolution or ``socks5h://`` for
     proxy-side resolution. If unset or empty, ``--http-proxy`` applies.
 

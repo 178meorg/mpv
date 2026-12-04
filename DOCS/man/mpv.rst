@@ -1331,6 +1331,11 @@ PROTOCOLS
 
     Play a path from  Samba share. (Requires FFmpeg support.)
 
+``bd-webdav-iso://longest/`` ``--bluray-device=URL``
+    Play a Blu-ray ISO image from an HTTP(S) URL using byte-range requests.
+    The server must return valid 206 responses. The image uses the same HTTP
+    headers, proxy and timeouts as the WebDAV directory protocol below.
+
 ``bd-webdav://longest/`` ``--bluray-device=URL``
     Play a Blu-ray directory on an HTTP(S) WebDAV server. Set the device URL
     to the directory **containing** ``BDMV/``, with a trailing slash before any

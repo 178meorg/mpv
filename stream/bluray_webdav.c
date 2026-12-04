@@ -26,6 +26,7 @@ struct disc {
     char *root, *query;
     const char *proxy;
     mp_mutex curl_lock;
+    mp_mutex image_lock;
     CURL *idle_curl;
 };
 
@@ -56,6 +57,7 @@ static void destroy_disc(void *ptr)
     struct disc *disc = ptr;
     if (disc->idle_curl)
         curl_easy_cleanup(disc->idle_curl);
+    mp_mutex_destroy(&disc->image_lock);
     mp_mutex_destroy(&disc->curl_lock);
 }
 
@@ -432,19 +434,44 @@ static BD_DIR_H *open_dir(void *opaque, const char *path)
     return NULL;
 }
 
+static int read_image_blocks(void *opaque, void *buf, int lba, int blocks)
+{
+    struct dav_file *f = opaque;
+    const int sector = 2048;
+    if (lba < 0 || blocks < 0 || (size_t)blocks > SIZE_MAX / sector)
+        return -1;
+    mp_mutex_lock(&f->disc->image_lock);
+    f->pos = (int64_t)lba * sector;
+    int64_t bytes = file_read(&f->api, buf, (int64_t)blocks * sector);
+    mp_mutex_unlock(&f->disc->image_lock);
+    return bytes < 0 ? -1 : bytes / sector;
+}
+
 int lzc_open_webdav_disc(BLURAY *bd, struct stream *stream, const char *url,
-                         const char *proxy)
+                         const char *proxy, bool image)
 {
     if (strncmp(url, "https://", 8) && strncmp(url, "http://", 7)) return 0;
     size_t n = strcspn(url, "?");
-    if (!n || url[n - 1] != '/' || strchr(url, '#')) return 0;
+    if (!n || (!image && url[n - 1] != '/') || strchr(url, '#')) return 0;
     struct disc *d = talloc_zero(stream, struct disc);
     mp_mutex_init(&d->curl_lock);
+    mp_mutex_init(&d->image_lock);
     talloc_set_destructor(d, destroy_disc);
     d->root = talloc_strndup(d, url, n);
     d->query = talloc_strdup(d, url + n);
     d->stream = stream;
     d->opts = mp_get_config_group(d, stream->global, &mp_network_conf);
     d->proxy = proxy && proxy[0] ? talloc_strdup(d, proxy) : d->opts->http_proxy;
+    if (image) {
+        struct dav_file *f = talloc_zero(d, struct dav_file);
+        f->api.internal = f;
+        f->disc = d;
+        f->url = talloc_strdup(f, url);
+        f->size = -1;
+        if (!refill(f, 0) || f->size % 2048)
+            return 0;
+        f->media = true;
+        return bd_open_stream(bd, f, read_image_blocks);
+    }
     return bd_open_files(bd, d, open_dir, open_file);
 }
